@@ -52,6 +52,35 @@ def test_dns_lookup_is_cached(monkeypatch):
     assert calls == [("cache-test.example", 443)]
 
 
+def test_async_locks_work_across_separate_event_loops(monkeypatch):
+    server._dns_cache.clear()
+
+    def fake_getaddrinfo(host, port, family, socktype):
+        return [(family, socktype, 0, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    for _ in range(2):
+        assert asyncio.run(
+            server._validate_public_url("https://multi-loop.example/")
+        ) == "https://multi-loop.example/"
+
+    async def scrape(_client, url, max_chars=server.MAX_TEXT_CHARS):
+        return {"url": url, "text": "ok", "links": []}
+
+    monkeypatch.setattr(server, "_scrape", scrape)
+    result = json.loads(
+        asyncio.run(server.crawl_site("https://multi-loop.example/", max_pages=1))
+    )
+    assert result["pages"] == [
+        {
+            "url": "https://multi-loop.example/",
+            "text": "ok",
+            "links": [],
+        }
+    ]
+
+
 def test_renderer_reuses_browser_but_creates_fresh_contexts(monkeypatch):
     class FakeRoute:
         def __init__(self):

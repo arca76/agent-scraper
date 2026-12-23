@@ -4,12 +4,14 @@ import asyncio
 import ipaddress
 import json
 import socket
+import threading
 import time
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 from urllib.parse import urldefrag, urljoin, urlsplit, urlunsplit
+from weakref import WeakKeyDictionary
 
 import httpx
 from bs4 import BeautifulSoup
@@ -28,7 +30,24 @@ DNS_CACHE_TTL = 300.0
 MAX_DNS_CACHE_ENTRIES = 256
 
 _dns_cache: dict[str, tuple[float, frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address]]] = {}
-_dns_cache_lock = asyncio.Lock()
+
+
+class _LoopLocalAsyncLock:
+    def __init__(self) -> None:
+        self._locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+        self._guard = threading.Lock()
+
+    def current(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        with self._guard:
+            lock = self._locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._locks[loop] = lock
+            return lock
+
+
+_dns_cache_lock = _LoopLocalAsyncLock()
 
 
 class ScrapeError(ValueError):
@@ -37,7 +56,7 @@ class ScrapeError(ValueError):
 
 async def _resolve_host(host: str, port: int) -> frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address]:
     now = time.monotonic()
-    async with _dns_cache_lock:
+    async with _dns_cache_lock.current():
         cached = _dns_cache.get(host)
         if cached and now - cached[0] < DNS_CACHE_TTL:
             return cached[1]
@@ -56,7 +75,7 @@ async def _resolve_host(host: str, port: int) -> frozenset[ipaddress.IPv4Address
     except (OSError, ValueError) as exc:
         raise ScrapeError(f"Could not resolve the host: {host}") from exc
 
-    async with _dns_cache_lock:
+    async with _dns_cache_lock.current():
         if len(_dns_cache) >= MAX_DNS_CACHE_ENTRIES:
             oldest = min(_dns_cache, key=lambda item: _dns_cache[item][0])
             _dns_cache.pop(oldest, None)
@@ -148,10 +167,10 @@ class Renderer:
     def __init__(self) -> None:
         self._playwright: Any = None
         self._browser: Any = None
-        self._lock = asyncio.Lock()
+        self._lock = _LoopLocalAsyncLock()
 
     async def _get_browser(self) -> Any:
-        async with self._lock:
+        async with self._lock.current():
             if self._browser is not None:
                 return self._browser
             try:
@@ -198,7 +217,7 @@ class Renderer:
             raise ScrapeError(f"JavaScript rendering failed: {exc}") from exc
 
     async def close(self) -> None:
-        async with self._lock:
+        async with self._lock.current():
             browser, self._browser = self._browser, None
             playwright, self._playwright = self._playwright, None
             try:
