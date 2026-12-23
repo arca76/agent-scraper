@@ -176,6 +176,88 @@ def test_renderer_reuses_browser_but_creates_fresh_contexts(monkeypatch):
     assert playwright.stopped
 
 
+def test_renderer_restarts_browser_for_a_new_event_loop(monkeypatch):
+    class FakeRoute:
+        request = types.SimpleNamespace(url="https://cdn.example/")
+
+        async def continue_(self):
+            pass
+
+        async def abort(self):
+            pass
+
+    class FakePage:
+        async def route(self, _pattern, handler):
+            self.guard = handler
+
+        async def goto(self, _url, **_kwargs):
+            await self.guard(FakeRoute())
+
+        async def content(self):
+            return "<html><body>rendered</body></html>"
+
+    class FakeContext:
+        async def new_page(self):
+            return FakePage()
+
+        async def close(self):
+            pass
+
+    class FakeBrowser:
+        async def new_context(self, **_kwargs):
+            return FakeContext()
+
+        async def close(self):
+            pass
+
+    class FakeChromium:
+        def __init__(self):
+            self.launch_count = 0
+
+        async def launch(self, **_kwargs):
+            self.launch_count += 1
+            return FakeBrowser()
+
+    class FakePlaywright:
+        def __init__(self, chromium):
+            self.chromium = chromium
+
+        async def stop(self):
+            pass
+
+    chromium = FakeChromium()
+
+    class FakeManager:
+        async def start(self):
+            return FakePlaywright(chromium)
+
+    api = types.ModuleType("playwright.async_api")
+    api.Error = type("PlaywrightError", (Exception,), {})
+    api.async_playwright = FakeManager
+    package = types.ModuleType("playwright")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, "playwright", package)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", api)
+
+    async def validate(url):
+        return url
+
+    monkeypatch.setattr(server, "_validate_public_url", validate)
+
+    renderer = server.Renderer()
+    assert asyncio.run(renderer.render("https://page.example/one")) == (
+        "<html><body>rendered</body></html>"
+    )
+
+    async def render_and_close():
+        result = await renderer.render("https://page.example/two")
+        await renderer.close()
+        return result
+
+    assert asyncio.run(render_and_close()) == "<html><body>rendered</body></html>"
+    assert chromium.launch_count == 2
+
+
 def test_request_follows_redirect_and_checks_each_destination(monkeypatch):
     checked = []
 

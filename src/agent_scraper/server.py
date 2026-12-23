@@ -167,12 +167,17 @@ class Renderer:
     def __init__(self) -> None:
         self._playwright: Any = None
         self._browser: Any = None
+        self._browser_loop: asyncio.AbstractEventLoop | None = None
         self._lock = _LoopLocalAsyncLock()
 
     async def _get_browser(self) -> Any:
+        loop = asyncio.get_running_loop()
         async with self._lock.current():
-            if self._browser is not None:
+            if self._browser is not None and self._browser_loop is loop:
                 return self._browser
+            self._browser = None
+            self._playwright = None
+            self._browser_loop = None
             try:
                 from playwright.async_api import async_playwright
             except ImportError as exc:
@@ -183,6 +188,7 @@ class Renderer:
 
             self._playwright = await async_playwright().start()
             self._browser = await self._playwright.chromium.launch(headless=True)
+            self._browser_loop = loop
             return self._browser
 
     async def render(self, url: str) -> str:
@@ -218,8 +224,14 @@ class Renderer:
 
     async def close(self) -> None:
         async with self._lock.current():
+            if self._browser_loop is not None and self._browser_loop is not asyncio.get_running_loop():
+                self._browser = None
+                self._playwright = None
+                self._browser_loop = None
+                return
             browser, self._browser = self._browser, None
             playwright, self._playwright = self._playwright, None
+            self._browser_loop = None
             try:
                 if browser is not None:
                     await browser.close()
